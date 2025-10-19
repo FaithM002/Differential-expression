@@ -1,0 +1,111 @@
+# Install and load necessary packages
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+BiocManager::install(c("limma", "AnnotationDbi", "hgu133plus2.db"), ask = FALSE)
+install.packages(c("dplyr", "tibble", "ggplot2", "pheatmap"), dependencies = TRUE)
+"hgu133plus2.db" %in% rownames(installed.packages())
+
+library(limma)
+library(AnnotationDbi)
+library(hgu133plus2.db)
+library(dplyr)
+library(tibble)
+library(ggplot2)
+library(pheatmap)
+
+# load processed_data' and 'phenotype_data'and 'groups' 
+load(FaithMuhuyu_class_3b_Assignment.RData)
+# Probe to gene mapping
+probe_ids <- rownames(processed_data)
+gene_symbols <- mapIds(hgu133plus2.db, keys = probe_ids, keytype = "PROBEID",
+                       column = "SYMBOL", multiVals = "first")
+
+# Create a dataframe with mapping
+gene_map_df <- gene_symbols %>%
+  as.data.frame() %>%
+  rownames_to_column("PROBEID") %>%
+  rename(SYMBOL = 2)
+
+# Add SYMBOL column to expression data
+processed_data_df <- processed_data %>%
+  as.data.frame() %>%
+  rownames_to_column("PROBEID") %>%
+  mutate(SYMBOL = gene_symbols[PROBEID]) %>%
+  relocate(SYMBOL, .after = PROBEID) %>%
+  filter(!is.na(SYMBOL))
+
+# Select only expression columns
+expr_only <- processed_data_df %>%
+  select(-PROBEID, -SYMBOL)
+
+# Average expression of multiple probes per gene
+averaged_data <- limma::avereps(as.matrix(expr_only), ID = processed_data_df$SYMBOL)
+
+# Prepare data matrix
+data <- as.data.frame(averaged_data)
+data <- data.matrix(data)
+
+# Create design matrix using your group factor defined during preprocessing
+design <- model.matrix(~0 + groups)
+colnames(design) <- levels(groups)
+
+# Fit linear model
+fit <- lmFit(data, design)
+
+ # Define contrasts for comparison (disease vs non_disease, combining non_disease groups)
+contrast_matrix <- makeContrasts(disease_vs_non_disease = disease - non_disease,
+                                 levels = design)
+fit2 <- contrasts.fit(fit, contrast_matrix)
+fit2 <- eBayes(fit2)
+
+# Extract DEG results with adjusted p-value and logFC thresholds
+deg_results <- topTable(fit2, coef = "disease_vs_non_disease", number = Inf, adjust.method = "BH")
+# Classify DEGs
+deg_results$threshold <- factor(ifelse(
+  deg_results$adj.P.Val < 0.1 & deg_results$logFC > 0.5, "Upregulated",
+  ifelse(deg_results$adj.P.Val < 0.1 & deg_results$logFC < -0.5, "Downregulated",
+         "No")
+))
+
+# Split DEGs
+upregulated <- subset(deg_results, threshold == "Upregulated")
+downregulated <- subset(deg_results, threshold == "Downregulated")
+deg_updown <- rbind(upregulated, downregulated)
+
+# Save result CSV files
+dir.create("Results", showWarnings = FALSE)
+write.csv(deg_results, "results/DEGs_Results.csv")
+write.csv(upregulated, "results/Upregulated_DEGs.csv")
+write.csv(downregulated, "results/Downregulated_DEGs.csv")
+write.csv(deg_updown, "results/Updown_DEGs.csv")
+
+# Volcano plot
+dir.create("plots", showWarnings = FALSE)
+png("plots/volcano_plot.png", width = 2000, height = 1500, res = 300)
+ggplot(deg_results, aes(x = logFC, y = -log10(adj.P.Val), color = threshold)) +
+  geom_point(alpha = 0.7, size = 2) +
+  scale_color_manual(values = c("Upregulated" = "red", "Downregulated" = "blue", "No" = "grey")) +
+  theme_minimal() +
+  labs(title = "Volcano Plot of Differentially Expressed Genes",
+       x = "log2 Fold Change",
+       y = "-log10 Adjusted P-value",
+       color = "Regulation")
+dev.off()
+
+# Heatmap of top 25 DEGs
+top_genes <- rownames(head(deg_updown[order(deg_updown$adj.P.Val), ], 25))
+heatmap_data <- data[top_genes, ]
+
+group_char <- as.character(groups)
+heatmap_names <- ave(group_char, group_char, FUN = function(x) paste0(x, "_", seq_along(x)))
+colnames(heatmap_data) <- heatmap_names
+
+png("plots/heatmap_top25_DEGs.png", width = 2000, height = 1500, res = 300)
+pheatmap(heatmap_data, scale = "none", cluster_rows = TRUE, cluster_cols = TRUE,
+         show_rownames = TRUE, show_colnames = TRUE,
+         color = colorRampPalette(c("blue", "white", "red"))(100),
+         fontsize_row = 6, fontsize_col = 8,
+         main = "Top 25 Differentially Expressed Genes")
+dev.off()
+
